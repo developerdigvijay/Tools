@@ -77,13 +77,18 @@ def transcribe_audio(audio_path):
         print(f"Error during transcription: {str(e)}")
         raise
 
-def generate_srt(subtitles, output_path, script=None):
+def generate_srt(subtitles, output_path, script=None, to_hinglish=False):
     """Generates SRT files with optional transliteration."""
     try:
         if script:
             transliterated_subtitles = []
             for sub in subtitles:
-                text = transliterate(sub.content, sanscript.ITRANS, script)
+                if to_hinglish:
+                    # Convert to Hindi first, then to ITRANS (Roman)
+                    hindi_text = transliterate(sub.content, sanscript.ITRANS, sanscript.DEVANAGARI)
+                    text = transliterate(hindi_text, sanscript.DEVANAGARI, sanscript.ITRANS)
+                else:
+                    text = transliterate(sub.content, sanscript.ITRANS, script)
                 transliterated_subtitles.append(
                     srt.Subtitle(index=sub.index, start=sub.start, end=sub.end, content=text)
                 )
@@ -122,11 +127,16 @@ def index():
             hindi_srt_file = os.path.join(app.config["OUTPUT_FOLDER"], f"{filename}_hindi.srt")
             generate_srt(subtitles, hindi_srt_file, sanscript.DEVANAGARI)
             
+            # Generate Hinglish SRT
+            hinglish_srt_file = os.path.join(app.config["OUTPUT_FOLDER"], f"{filename}_hinglish.srt")
+            generate_srt(subtitles, hinglish_srt_file, None, to_hinglish=True)
+            
             return render_template(
                 "index.html",
                 message="Transcription Completed!",
                 eng_srt=f"{filename}_eng.srt",
-                hindi_srt=f"{filename}_hindi.srt"
+                hindi_srt=f"{filename}_hindi.srt",
+                hinglish_srt=f"{filename}_hinglish.srt"
             )
 
         except Exception as e:
