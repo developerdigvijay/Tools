@@ -4,3 +4,4 @@ ffmpeg
 indic-transliteration
 googletrans==4.0.0-rc1
 werkzeug
+srt
