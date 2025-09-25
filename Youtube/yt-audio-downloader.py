@@ -49,19 +49,15 @@ while True:
 # Use the current script directory as the output directory
 dir_path = os.path.dirname(os.path.abspath(__file__))
 
-# Ensure the output directory exists (should always exist)
+# Ensure the directory exists (should always exist)
 os.makedirs(dir_path, exist_ok=True)
 
-# Create output directory for audio files
-output_dir = os.path.join(dir_path, 'output')
-os.makedirs(output_dir, exist_ok=True)
-
-print("Using output directory:", output_dir)
+print("Using directory:", dir_path)
 
 # yt-dlp options to download the best audio only
 ydl_opts = {
     'format': 'bestaudio/best',  # Get best available audio
-    'outtmpl': os.path.join(output_dir, '%(title)s.%(ext)s'),  # Save in output directory
+    'outtmpl': os.path.join(dir_path, '%(title)s.%(ext)s'),  # Save in script directory
     'noplaylist': True,  # Only download single video
     'quiet': False,  # Show download progress
     'ffmpeg_location': os.path.dirname(ffmpeg_path),  # Set FFmpeg location
