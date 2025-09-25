@@ -35,13 +35,22 @@ class InstaDownloader:
 
     def login(self):
         try:
+            username = input("Enter Instagram username: ").strip()
+            if not username:
+                print("❌ Username cannot be empty.")
+                return False
+
+            self.session_file = f"instagram_session_{username}.txt"
+
             if os.path.exists(self.session_file):
-                self.L.load_session_from_file(None, self.session_file)
-                print("✓ Using saved login session")
-                return True
+                try:
+                    self.L.load_session_from_file(username, self.session_file)
+                    print(f"✓ Welcome back, {username}! Using saved session.")
+                    return True
+                except Exception as e:
+                    print(f"⚠️  Could not load session: {e}. Please log in again.")
             
             print("\n⚠️  Login required for high-quality downloads")
-            username = input("Enter Instagram username: ")
             password = input("Enter Instagram password: ")
             
             time.sleep(random.uniform(2, 4))
@@ -61,12 +70,12 @@ class InstaDownloader:
             return False
 
     def extract_shortcode(self, url):
-        patterns = [r"/reel/([^/]+)/"]
+        patterns = [r"/(?:p|reel)/([^/]+)"]
         for pattern in patterns:
             match = re.search(pattern, url)
             if match:
                 return match.group(1).split('?')[0]
-        raise ValueError("❌ Invalid Instagram Reels URL")
+        raise ValueError("❌ Invalid Instagram URL")
 
     def download_content(self, url):
         try:
