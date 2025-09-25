@@ -4,6 +4,9 @@ import os
 from werkzeug.utils import secure_filename
 import datetime
 
+# Add ffmpeg to PATH
+os.environ["PATH"] += os.pathsep + r"d:\TOOLS\ffmpeg\bin"
+
 app = Flask(__name__)
 
 # Configure upload settings
@@ -65,4 +68,4 @@ def transcribe_audio():
 
 if __name__ == '__main__':
     ensure_folders_exist()
-    app.run(debug=True) 
+    app.run(debug=True)
