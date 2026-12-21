@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Whisper · Local transcription</title>
+  <link rel="stylesheet" href="{{ url_for('static',filename='styles.css') }}">
+  <script defer src="{{ url_for('static',filename='exports.js') }}"></script>
+  <script defer src="{{ url_for('static',filename='app.js') }}"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+      <rect width="36" height="36" rx="11" fill="currentColor"/>
+      <path d="M8 16v4m5-9v14m5-18v22m5-16v10m5-8v6" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+    </svg>Whisper</div>
+    <span class="badge">On this device</span>
+  </header>
+  <main>
+    <h1>Transcribe a recording</h1>
+    <p class="intro">Turn speech into editable text and timed subtitles. Your media stays on this computer.</p>
+    <div class="layout">
+      <form id="form" action="/transcribe" method="post" enctype="multipart/form-data">
+        <h2>Recording</h2>
+        <label class="drop" id="drop">
+          <input id="file" type="file" name="file" accept="{{ extensions }}" required>
+          <svg width="32" height="32" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" aria-hidden="true">
+            <path d="M12 16V3m-5 5 5-5 5 5M4 15v4q0 2 2 2h12q2 0 2-2v-4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <strong id="chosen">Drop a file or browse</strong>
+          <span id="size">Up to {{ limit }} MB · {{ minutes }} minutes</span>
+        </label>
+        <details><summary>Supported formats</summary>{{ extensions.replace(',', ', ') }}</details>
+        <label for="language">Spoken language</label>
+        <select id="language" name="language">
+          {% for value,name in languages.items() %}<option value="{{ value }}">{{ name }}</option>{% endfor %}
+        </select>
+        <label for="model">Whisper model</label>
+        <select id="model" name="model" aria-describedby="advice">
+          {% for model in models %}<option value="{{ model }}" {% if model=='base' %}selected{% endif %}>{{ model.title() }}</option>{% endfor %}
+        </select>
+        <p id="advice" aria-live="polite"></p>
+        <button class="primary" type="submit" id="submit">Transcribe</button>
+        <small>{{ 'Missing model weights will download on first use.' if downloads else 'Only cached models are enabled.' }}</small>
+      </form>
+      <section aria-labelledby="result">
+        <div class="row"><h2 id="result">Transcript</h2><span id="count"></span></div>
+        <div class="status" role="status" id="status">Choose a recording to begin.</div>
+        <progress id="progress" aria-label="Processing recording" hidden></progress>
+        <textarea id="editor" aria-label="Edit transcript" aria-describedby="help" placeholder="Your transcript will appear here." disabled></textarea>
+        <p id="help">Keep one line per segment for timed exports. The original text is saved to the local output folder.</p>
+        <div class="row buttons" role="group" aria-label="Download edited transcript">
+          <button data-format="txt" disabled>↓ TXT</button>
+          <button data-format="srt" disabled>↓ SRT</button>
+          <button data-format="json" disabled>↓ JSON</button>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

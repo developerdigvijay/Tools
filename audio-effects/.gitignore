@@ -1,0 +1,9 @@
+output/
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.ogg
+*.aac
+*.mp4
+*.opus

@@ -1,0 +1,10 @@
+"use strict";
+const assert = require("node:assert/strict");
+const {stamp, exportText} = require("./static/exports.js");
+const data = {language: "hi", segments: [{start_ms: 125, end_ms: 1090, text: "old"}]};
+assert.equal(stamp(3601123), "01:00:01,123");
+assert.equal(exportText(data,"edited","txt"), "edited");
+assert.equal(exportText(data,"edited","srt"), "1\n00:00:00,125 --> 00:00:01,090\nedited\n");
+assert.equal(JSON.parse(exportText(data,"नया","json")).segments[0].text,"नया");
+assert.throws(() => exportText(data,"too\nmany","srt"));
+console.log("Five export assertions passed.");

@@ -1,0 +1,7 @@
+uploads/
+output/
+*.wav
+*.mp3
+*.mp4
+*.srt
+*.vtt

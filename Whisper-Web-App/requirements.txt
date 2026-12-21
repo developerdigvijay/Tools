@@ -1,4 +1,0 @@
-flask==2.0.1
-openai-whisper
-torch
-numpy 

@@ -1,4 +1,33 @@
+# Local environments, caches and credentials
+.venv*/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+*.log
+*.part
+*.tmp
+models/
+*.pt
+*.safetensors
+*.onnx
+*.ckpt
 # Instagram session files contain authentication cookies.
 instagram_session_*.txt
 instagram_session_*.session
-reels-downloader/sessions/
+downloads/sessions/
+
+# Default outputs when commands run from the repository root
+/package_sizes.csv
+/package_sizes.json
+/result.txt
+/*.srt
+/*.wav
+/*.mp3
+/*.flac
+/converted/
+*.bin
+*.gguf

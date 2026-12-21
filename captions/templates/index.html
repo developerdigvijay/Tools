@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Fast Caption Generator</title>
+    <style>
+      body {
+        font-family: Arial, sans-serif;
+        text-align: center;
+        padding: 20px;
+        background-color: #f4f4f4;
+      }
+      .container {
+        max-width: 560px;
+        margin: auto;
+        padding: 20px;
+        background: white;
+        border-radius: 10px;
+        box-shadow: 0 0 10px rgba(0, 0, 0, 0.1);
+      }
+      .upload-form {
+        margin: 20px 0;
+        text-align: left;
+      }
+      .file-input,
+      select {
+        box-sizing: border-box;
+        margin: 10px 0;
+        padding: 10px;
+        width: 100%;
+      }
+      .submit-btn {
+        background: #4caf50;
+        color: white;
+        padding: 10px 20px;
+        border: none;
+        border-radius: 5px;
+        cursor: pointer;
+        width: 100%;
+      }
+      .submit-btn:hover {
+        background: #45a049;
+      }
+      .submit-btn:disabled {
+        cursor: wait;
+        opacity: 0.7;
+      }
+      .message {
+        margin: 20px 0;
+        padding: 10px;
+        border-radius: 5px;
+      }
+      .success {
+        background: #d4edda;
+        color: #155724;
+      }
+      .error {
+        background: #f8d7da;
+        color: #721c24;
+      }
+      .progress-section {
+        margin: 20px 0;
+        text-align: left;
+      }
+      progress {
+        width: 100%;
+        height: 20px;
+      }
+      .hint {
+        color: #555;
+        font-size: 0.9rem;
+      }
+      .download-btn {
+        display: block;
+        margin: 10px auto;
+        padding: 10px 20px;
+        background: #007bff;
+        color: white;
+        text-decoration: none;
+        border-radius: 5px;
+        width: 200px;
+      }
+      .download-btn:hover {
+        background: #0056b3;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <h1>Fast Caption Generator</h1>
+      <p>Upload a song or audio file to create English, Hindi, and Hinglish subtitles.</p>
+
+      <form class="upload-form" id="uploadForm">
+        <label for="audioFile">Audio file (MP3, WAV, or M4A)</label>
+        <input
+          class="file-input"
+          type="file"
+          id="audioFile"
+          name="file"
+          accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4"
+          required
+        />
+
+        <label for="model">Whisper model</label>
+        <select id="model" name="model">
+          {% for model in models %}
+          <option value="{{ model }}" {% if model == "medium" %}selected{% endif %}>
+            {{ model }}{% if model == "medium" %} (recommended){% endif %}
+          </option>
+          {% endfor %}
+        </select>
+        <p class="hint">
+          Larger models can be more accurate, but need more memory and time.
+          Upload limit: {{ max_upload_mb }} MB.
+        </p>
+        <button class="submit-btn" id="submitButton" type="submit">Generate Captions</button>
+      </form>
+
+      <section class="progress-section" id="progressSection" hidden aria-live="polite">
+        <p id="progressMessage">Preparing upload…</p>
+        <progress id="progressBar" max="100" value="0"></progress>
+      </section>
+      <div class="message" id="message" role="status" hidden></div>
+
+      <section id="results" hidden>
+        <h2>Download captions</h2>
+        <div id="downloadLinks"></div>
+      </section>
+    </main>
+
+    <script>
+      const form = document.getElementById("uploadForm");
+      const fileInput = document.getElementById("audioFile");
+      const submitButton = document.getElementById("submitButton");
+      const progressSection = document.getElementById("progressSection");
+      const progressBar = document.getElementById("progressBar");
+      const progressMessage = document.getElementById("progressMessage");
+      const messageBox = document.getElementById("message");
+      const results = document.getElementById("results");
+      const downloadLinks = document.getElementById("downloadLinks");
+      let pollTimer;
+
+      function showMessage(text, isError = false) {
+        messageBox.textContent = text;
+        messageBox.className = `message ${isError ? "error" : "success"}`;
+        messageBox.hidden = false;
+      }
+
+      function setProgress(text, value = null) {
+        progressMessage.textContent = text;
+        if (value === null) {
+          progressBar.removeAttribute("value");
+        } else {
+          progressBar.value = value;
+        }
+      }
+
+      function addDownloadLinks(downloads) {
+        const labels = {
+          english: "English captions (.srt)",
+          hindi: "Hindi captions (.srt)",
+          hinglish: "Hinglish captions (.srt)",
+        };
+        downloadLinks.replaceChildren();
+        for (const [language, href] of Object.entries(downloads)) {
+          const link = document.createElement("a");
+          link.className = "download-btn";
+          link.href = href;
+          link.textContent = labels[language] || `${language} captions (.srt)`;
+          downloadLinks.appendChild(link);
+        }
+        results.hidden = false;
+      }
+
+      async function pollJob(jobId) {
+        try {
+          const response = await fetch(`/progress/${encodeURIComponent(jobId)}`);
+          const job = await response.json();
+          if (!response.ok) {
+            throw new Error(job.error || "Could not check transcription progress.");
+          }
+
+          setProgress(job.message, job.percent);
+          if (job.status === "complete") {
+            clearInterval(pollTimer);
+            showMessage(job.message);
+            addDownloadLinks(job.downloads);
+            submitButton.disabled = false;
+          } else if (job.status === "error") {
+            clearInterval(pollTimer);
+            showMessage(job.message, true);
+            submitButton.disabled = false;
+          }
+        } catch (error) {
+          clearInterval(pollTimer);
+          progressSection.hidden = true;
+          showMessage(error.message, true);
+          submitButton.disabled = false;
+        }
+      }
+
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (!fileInput.files.length) {
+          showMessage("Choose an audio file first.", true);
+          return;
+        }
+
+        clearInterval(pollTimer);
+        results.hidden = true;
+        messageBox.hidden = true;
+        progressSection.hidden = false;
+        submitButton.disabled = true;
+        setProgress("Uploading audio…", 0);
+
+        const request = new XMLHttpRequest();
+        request.open("POST", "/");
+        request.upload.addEventListener("progress", (progressEvent) => {
+          if (progressEvent.lengthComputable) {
+            const percent = Math.round((progressEvent.loaded / progressEvent.total) * 100);
+            setProgress(`Uploading audio… ${percent}%`, percent);
+          }
+        });
+        request.addEventListener("load", () => {
+          let response;
+          try {
+            response = JSON.parse(request.responseText);
+          } catch (_error) {
+            showMessage("The server returned an invalid response.", true);
+            progressSection.hidden = true;
+            submitButton.disabled = false;
+            return;
+          }
+
+          if (request.status !== 202) {
+            showMessage(response.error || "Upload failed.", true);
+            progressSection.hidden = true;
+            submitButton.disabled = false;
+            return;
+          }
+
+          setProgress("Upload complete. Waiting for transcription…", null);
+          pollTimer = setInterval(() => pollJob(response.job_id), 1000);
+          pollJob(response.job_id);
+        });
+        request.addEventListener("error", () => {
+          progressSection.hidden = true;
+          showMessage("Upload failed. Check your connection and try again.", true);
+          submitButton.disabled = false;
+        });
+
+        const data = new FormData(form);
+        request.send(data);
+      });
+    </script>
+  </body>
+</html>
