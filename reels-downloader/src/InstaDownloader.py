@@ -1,355 +1,470 @@
-import instaloader
+"""Download Instagram Reels with Instaloader and streamed HTTP downloads."""
+
+import getpass
 import os
-from pathlib import Path
+import platform
 import re
-from datetime import datetime
+import sys
 import time
-import random
-import json
+from pathlib import Path
+from urllib.parse import urlparse
+
+try:
+    import instaloader
+    import requests
+except ImportError as error:
+    print(f"Missing dependency: {error.name}. Install requirements with:")
+    print("python -m pip install -r requirements.txt")
+    sys.exit(1)
+
+
+def get_session_directory():
+    if platform.system() == "Windows":
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif platform.system() == "Darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return root / "reels-downloader" / "sessions"
+
+
+def validate_reel_url(url):
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if host != "instagram.com" and not host.endswith(".instagram.com"):
+        return None
+
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) < 2 or parts[0].lower() not in ("reel", "reels"):
+        return None
+    shortcode = parts[1]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", shortcode):
+        return None
+    return shortcode
+
+
+def format_bytes(value):
+    size = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def response_status(error):
+    response = getattr(error, "response", None)
+    return getattr(response, "status_code", None) or getattr(error, "status_code", None)
+
 
 class InstaDownloader:
     def __init__(self):
-        self.L = instaloader.Instaloader(
-            download_videos=True,
+        self.loader = instaloader.Instaloader(
+            download_videos=False,
             download_video_thumbnails=False,
             download_geotags=False,
             download_comments=False,
-            save_metadata=True,  # Enable metadata to access full quality info
+            save_metadata=False,
             compress_json=False,
-            post_metadata_txt_pattern='',
-            max_connection_attempts=5,
-            request_timeout=60,
-            sleep=True,
-            quiet=False,
-            download_pictures=False  # Only download videos for Reels
+            max_connection_attempts=1,
+            request_timeout=30,
+            sleep=False,
+            quiet=True,
+            download_pictures=False,
         )
-        
-        self.L.context._session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': '*/*',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive',
-            'Referer': 'https://www.instagram.com/',
-            'Sec-Ch-Ua': '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
-            'Sec-Ch-Ua-Mobile': '?0',
-            'Sec-Ch-Ua-Platform': '"Windows"',
-            'Sec-Fetch-Dest': 'empty',
-            'Sec-Fetch-Mode': 'cors',
-            'Sec-Fetch-Site': 'same-origin',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Instagram-AJAX': '1',
-            'X-Instagram-Web-Client-Info': '1'
-        })
-        
-        self.session_file = "instagram_session.txt"
-        
-        # Configure for highest quality downloads
-        self.L.context._session.headers.update({
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Cache-Control': 'no-cache',
-            'Pragma': 'no-cache',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            'Sec-Fetch-Site': 'none',
-            'Upgrade-Insecure-Requests': '1'
-        })
+        self.session_dir = get_session_directory()
+        self.username = None
+        self.authenticated = False
+        try:
+            self.session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not self._restrict_permissions(self.session_dir, directory=True):
+                self.session_dir = None
+                print("Private session storage is unavailable; public Reels can still be tried.")
+        except OSError:
+            self.session_dir = None
+            print("Warning: Private session storage is unavailable; public Reels can still be tried.")
+        self.validate_saved_session_files()
+
+    @staticmethod
+    def _restrict_permissions(path, directory=False):
+        if os.name == "nt":
+            return True
+        try:
+            os.chmod(path, 0o700 if directory else 0o600)
+            return True
+        except OSError:
+            print(f"Warning: Could not restrict permissions for {path}.")
+            return False
+
+    def validate_saved_session_files(self):
+        if self.session_dir is None:
+            return
+        for session_file in self.session_dir.glob("instagram_session_*.session"):
+            try:
+                if not session_file.is_file() or session_file.stat().st_size == 0:
+                    print(f"Saved session file is empty or invalid: {session_file.name}")
+                    continue
+                with session_file.open("rb"):
+                    pass
+                if not self._restrict_permissions(session_file):
+                    continue
+                username = session_file.stem.replace("instagram_session_", "", 1)
+                print(f"Saved session found: {username}")
+            except OSError:
+                print(f"Saved session file cannot be read: {session_file.name}")
+
+    @staticmethod
+    def _safe_username(username):
+        return re.sub(r"[^A-Za-z0-9._-]", "_", username)
+
+    def _session_path(self, username):
+        if self.session_dir is None:
+            raise OSError("Private session storage is unavailable.")
+        return self.session_dir / f"instagram_session_{self._safe_username(username)}.session"
+
+    def _legacy_session_paths(self, username):
+        file_name = f"instagram_session_{self._safe_username(username)}.txt"
+        locations = {
+            Path.cwd() / file_name,
+            Path(__file__).resolve().parents[1] / file_name,
+        }
+        return [location for location in locations if location.is_file()]
+
+    def _test_saved_session(self, username):
+        new_session = self._session_path(username) if self.session_dir else None
+        candidates = (
+            ([new_session] if new_session.is_file() else [])
+            if new_session
+            else []
+        ) + self._legacy_session_paths(username)
+        for session_file in candidates:
+            try:
+                if not self._restrict_permissions(session_file):
+                    continue
+                self.loader.load_session_from_file(username, str(session_file))
+                logged_in_as = self.loader.context.test_login()
+                if not logged_in_as or logged_in_as.lower() != username.lower():
+                    print("The saved Instagram session has expired or is no longer valid.")
+                    continue
+
+                self.username = username
+                self.authenticated = True
+                if session_file != new_session:
+                    if self.session_dir:
+                        try:
+                            self._save_session()
+                        except OSError:
+                            print("Could not move the saved session to private config storage.")
+                        else:
+                            try:
+                                session_file.unlink()
+                            except OSError:
+                                print("The old session file could not be removed; delete it manually when safe.")
+                    else:
+                        print("Using the existing session without moving it to private config storage.")
+                else:
+                    if not self._restrict_permissions(session_file):
+                        return False
+                print(f"Reusing saved session for {username}.")
+                return True
+            except (OSError, ValueError, instaloader.exceptions.InstaloaderException) as error:
+                print(f"Could not validate the saved session: {self.actionable_error(error)}")
+                if isinstance(error, instaloader.exceptions.TooManyRequestsException):
+                    return None
+                if isinstance(error, instaloader.exceptions.ConnectionException):
+                    return None
+                continue
+        return False
+
+    def _save_session(self):
+        session_file = self._session_path(self.username)
+        self.loader.save_session_to_file(str(session_file))
+        if not self._restrict_permissions(session_file):
+            try:
+                session_file.unlink()
+            except OSError:
+                print(f"Warning: Remove the unsecured session file manually: {session_file}")
+            raise OSError("Session file permissions could not be restricted.")
 
     def login(self):
         try:
-            username = input("Enter Instagram username: ").strip()
-            if not username:
-                print("❌ Username cannot be empty.")
-                return False
+            username = input("Instagram username (press Enter to cancel): ").strip()
+        except EOFError:
+            return False
+        if not username:
+            return False
 
-            self.session_file = f"instagram_session_{username}.txt"
-
-            if os.path.exists(self.session_file):
-                try:
-                    self.L.load_session_from_file(username, self.session_file)
-                    print(f"✓ Welcome back, {username}! Using saved session.")
-                    return True
-                except Exception as e:
-                    print(f"⚠️  Could not load session: {e}. Please log in again.")
-            
-            print("\n⚠️  Login required for MAXIMUM QUALITY downloads")
-            print("   (Logged-in users get access to highest resolution videos)")
-            password = input("Enter Instagram password: ")
-            
-            time.sleep(random.uniform(2, 4))
-            
-            self.L.context.login(username, password)
-            
-            self.L.save_session_to_file(self.session_file)
-            print("✓ Login successful")
-            
-            time.sleep(random.uniform(1, 2))
+        saved_session = self._test_saved_session(username)
+        if saved_session is True:
             return True
-            
-        except Exception as e:
-            print(f"❌ Login failed: {str(e)}")
-            if os.path.exists(self.session_file):
-                os.remove(self.session_file)
+        if saved_session is None:
             return False
 
-    def extract_shortcode(self, url):
-        patterns = [r"/(?:p|reel)/([^/]+)"]
-        for pattern in patterns:
-            match = re.search(pattern, url)
-            if match:
-                return match.group(1).split('?')[0]
-        raise ValueError("❌ Invalid Instagram URL")
-
-    def get_highest_quality_video_url(self, post):
-        """Get the highest quality video URL from a post with comprehensive quality detection"""
+        print("Sign in only if you are authorized to access this Reel.")
         try:
-            if post.is_video:
-                video_urls = []
-                
-                # Method 1: Direct video_url from post
-                if hasattr(post, 'video_url') and post.video_url:
-                    video_urls.append((post.video_url, 'direct_video_url', 0, 0))
-                
-                # Method 2: Check post._node for all video sources
-                if hasattr(post, '_node') and post._node:
-                    node = post._node
-                    
-                    # Check video_versions array (most reliable for quality)
-                    if 'video_versions' in node:
-                        for version in node['video_versions']:
-                            if 'url' in version:
-                                height = version.get('height', 0)
-                                width = version.get('width', 0)
-                                video_urls.append((version['url'], f"video_versions", width, height))
-                    
-                    # Check for video_url in node
-                    if 'video_url' in node and node['video_url']:
-                        video_urls.append((node['video_url'], 'node_video_url', 0, 0))
-                    
-                    # Check for additional video sources
-                    if 'carousel_media' in node:
-                        for media in node['carousel_media']:
-                            if media.get('media_type') == 2:  # Video type
-                                if 'video_versions' in media:
-                                    for version in media['video_versions']:
-                                        if 'url' in version:
-                                            height = version.get('height', 0)
-                                            width = version.get('width', 0)
-                                            video_urls.append((version['url'], f"carousel_video", width, height))
-                
-                # Method 3: Check post data for additional sources
-                if hasattr(post, '_full_metadata_dict'):
-                    metadata = post._full_metadata_dict
-                    if 'video_versions' in metadata:
-                        for version in metadata['video_versions']:
-                            if 'url' in version:
-                                height = version.get('height', 0)
-                                width = version.get('width', 0)
-                                video_urls.append((version['url'], f"metadata_video", width, height))
-                
-                # Remove duplicates and sort by quality
-                unique_urls = {}
-                for url, source, width, height in video_urls:
-                    if url not in unique_urls:
-                        unique_urls[url] = (source, width, height)
-                    else:
-                        # Keep the one with better resolution info
-                        _, existing_width, existing_height = unique_urls[url]
-                        if width * height > existing_width * existing_height:
-                            unique_urls[url] = (source, width, height)
-                
-                if unique_urls:
-                    # Sort by resolution (width * height), then by source preference
-                    def get_quality_score(item):
-                        url, (source, width, height) = item
-                        resolution_score = width * height
-                        
-                        # Prefer certain sources for quality
-                        source_priority = {
-                            'video_versions': 1000,
-                            'carousel_video': 800,
-                            'metadata_video': 600,
-                            'node_video_url': 400,
-                            'direct_video_url': 200
-                        }
-                        
-                        priority = source_priority.get(source, 100)
-                        return resolution_score + priority
-                    
-                    sorted_urls = sorted(unique_urls.items(), key=get_quality_score, reverse=True)
-                    best_url, (best_source, best_width, best_height) = sorted_urls[0]
-                    
-                    resolution_info = f"{best_width}x{best_height}" if best_width and best_height else "unknown resolution"
-                    print(f"🎥 Selected highest quality video: {best_source} ({resolution_info})")
-                    
-                    # Show available qualities for transparency
-                    if len(sorted_urls) > 1:
-                        print(f"📊 Available qualities:")
-                        for i, (url, (source, width, height)) in enumerate(sorted_urls[:3]):
-                            res = f"{width}x{height}" if width and height else "unknown"
-                            marker = "👑" if i == 0 else "  "
-                            print(f"   {marker} {source}: {res}")
-                    
-                    return best_url
-            
-            return None
-        except Exception as e:
-            print(f"⚠️  Could not determine video quality: {e}")
-            return None
+            password = getpass.getpass("Instagram password (input hidden): ")
+        except EOFError:
+            return False
+        if not password:
+            print("No password entered; continuing without login.")
+            return False
 
-    def _download_video_direct(self, video_url, post, download_path):
-        """Download video directly from URL with highest quality"""
         try:
-            import requests
-            
-            # Create filename based on post info
-            if post.caption:
-                # Clean caption for filename
-                caption = re.sub(r'[^\w\s-]', '', post.caption)
-                caption = re.sub(r'[-\s]+', '-', caption)
-                filename = f"{caption[:50]}-{post.shortcode}.mp4"
-            else:
-                filename = f"instagram_reel_{post.shortcode}.mp4"
-            
-            # Save directly in current working directory
-            file_path = Path.cwd() / filename
-            
-            print(f"📥 Downloading video from: {video_url[:50]}...")
-            
-            # Download with session headers for authentication
-            response = self.L.context._session.get(video_url, stream=True, timeout=60)
-            response.raise_for_status()
-            
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded_size = 0
-            
-            with open(file_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded_size += len(chunk)
-                        
-                        # Show progress if we know total size
-                        if total_size > 0:
-                            progress = (downloaded_size / total_size) * 100
-                            print(f"\r📊 Download progress: {progress:.1f}%", end='', flush=True)
-            
-            print(f"\n✅ Video saved as: {filename}")
-            
-            # Validate download success
-            if file_path.exists() and file_path.stat().st_size > 0:
-                print(f"🎉 High-quality download successful! File size: {file_path.stat().st_size / 1024 / 1024:.1f} MB")
-                return True
-            else:
-                print("⚠️  Download completed but file validation failed")
+            self.loader.login(username, password)
+        except instaloader.exceptions.TwoFactorAuthRequiredException:
+            try:
+                code = input("Enter the two-factor authentication code: ").strip()
+            except EOFError:
                 return False
-            
-        except Exception as e:
-            print(f"❌ Direct download failed: {e}")
+            if not code:
+                print("No two-factor code entered. Complete verification and try again.")
+                return False
+            try:
+                self.loader.two_factor_login(code)
+            except instaloader.exceptions.InstaloaderException as error:
+                print(self.actionable_error(error))
+                return False
+        except instaloader.exceptions.LoginException as error:
+            print(self.actionable_error(error))
             return False
+        except instaloader.exceptions.InstaloaderException as error:
+            print(self.actionable_error(error))
+            return False
+
+        self.username = username
+        self.authenticated = True
+        try:
+            self._save_session()
+        except OSError:
+            print("Login succeeded, but the session could not be saved securely.")
+        else:
+            print(f"Login successful. Session saved in your private config folder.")
+        return True
+
+    def actionable_error(self, error):
+        status = response_status(error)
+        message = str(error).lower()
+
+        if (
+            status == 429
+            or isinstance(error, instaloader.exceptions.TooManyRequestsException)
+            or "429" in message
+            or "rate limit" in message
+            or "rate limited" in message
+            or "too many requests" in message
+        ):
+            return "Instagram is rate-limiting requests (HTTP 429). Stop retries and wait before trying again."
+        if any(term in message for term in ("checkpoint", "challenge", "two-factor")):
+            return (
+                "Instagram requires a security check. Complete the checkpoint in the official Instagram "
+                "app or website, then try again."
+            )
+        if isinstance(error, instaloader.exceptions.PrivateProfileNotFollowedException):
+            return "This Reel is private. Sign in with an account that is allowed to view it."
+        if isinstance(error, instaloader.exceptions.QueryReturnedNotFoundException):
+            return "Reel not found. Check the URL; it may have been removed or made unavailable."
+        if status == 404:
+            return "Reel not found or unavailable. Check the URL and try again."
+        if isinstance(error, requests.Timeout) or "timed out" in message or "timeout" in message:
+            return "The request timed out. Check your connection and try again later."
+        if isinstance(error, requests.ConnectionError):
+            return "Network connection failed. Check your internet connection and try again."
+        if status == 401 or any(term in message for term in ("session expired", "not logged in", "login required")):
+            return "Instagram returned HTTP 401 or requires login. The session may be expired; sign in again if authorized."
+        if status == 403:
+            return "Instagram returned HTTP 403. Access is denied; the Reel may be private or restricted."
+        return "Instagram could not provide this Reel. Check the link, account access, and try again later."
+
+    def fetch_post(self, shortcode):
+        try:
+            return instaloader.Post.from_shortcode(self.loader.context, shortcode)
+        except instaloader.exceptions.LoginRequiredException:
+            if self.authenticated:
+                print("The saved Instagram session appears to have expired.")
+                self.authenticated = False
+                self.username = None
+            if not self.login():
+                raise
+            return instaloader.Post.from_shortcode(self.loader.context, shortcode)
+        except instaloader.exceptions.PrivateProfileNotFollowedException:
+            if self.authenticated or not self.login():
+                raise
+            return instaloader.Post.from_shortcode(self.loader.context, shortcode)
+
+    @staticmethod
+    def make_output_path(post, shortcode):
+        caption = (getattr(post, "caption", None) or "").splitlines()
+        title = caption[0] if caption else ""
+        title = re.sub(r"[^\w.-]+", "-", title, flags=re.UNICODE).strip("-.")[:60]
+        stem = f"{title}-{shortcode}" if title else f"instagram_reel_{shortcode}"
+        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")
+        base_path = Path.cwd() / f"{stem}.mp4"
+        candidate = base_path
+        index = 1
+        while candidate.exists():
+            candidate = base_path.with_name(f"{base_path.stem} ({index}){base_path.suffix}")
+            index += 1
+        return candidate
+
+    @staticmethod
+    def _show_progress(downloaded, total, started, last_update, force=False):
+        now = time.monotonic()
+        if not force and now - last_update < 0.15:
+            return last_update
+
+        elapsed = max(now - started, 0.001)
+        speed = downloaded / elapsed
+        if total > 0:
+            percent = min(100.0, downloaded * 100.0 / total)
+            eta = max(0, int((total - downloaded) / speed)) if speed else 0
+            filled = int(percent * 24 / 100)
+            bar = "#" * filled + "-" * (24 - filled)
+            message = (
+                f"\r[{bar}] {percent:5.1f}% | {format_bytes(downloaded)} / "
+                f"{format_bytes(total)} | {format_bytes(speed)}/s | ETA {eta}s"
+            )
+        else:
+            filled = min(24, int(downloaded / (1024 * 1024)))
+            bar = "#" * filled + "-" * (24 - filled)
+            message = (
+                f"\r[{bar}] Downloaded {format_bytes(downloaded)} | "
+                f"{format_bytes(speed)}/s | total size/ETA unknown"
+            )
+        print(message, end="", flush=True)
+        return now
+
+    def download_video(self, post, shortcode):
+        if not getattr(post, "is_video", False):
+            raise ValueError("This Reel does not contain a downloadable video.")
+        video_url = getattr(post, "video_url", None)
+        if not video_url:
+            raise ValueError("Instagram did not provide a video URL for this Reel.")
+
+        output_path = self.make_output_path(post, shortcode)
+        partial_path = output_path.with_suffix(output_path.suffix + ".part")
+        downloaded = 0
+        total = 0
+        started = time.monotonic()
+        last_update = 0.0
+        displayed_progress = False
+
+        try:
+            with requests.get(video_url, stream=True, timeout=(15, 60)) as response:
+                status = response.status_code
+                if status >= 400:
+                    response.raise_for_status()
+                try:
+                    total = int(response.headers.get("Content-Length", "0"))
+                except (TypeError, ValueError):
+                    total = 0
+
+                with partial_path.open("wb") as output_file:
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        output_file.write(chunk)
+                        downloaded += len(chunk)
+                        last_update = self._show_progress(
+                            downloaded, total, started, last_update
+                        )
+                        displayed_progress = True
+
+            if downloaded == 0:
+                raise OSError("The response did not contain any video data.")
+            partial_path.replace(output_path)
+            self._show_progress(downloaded, total, started, last_update, force=True)
+            displayed_progress = True
+            print(f"\nSaved Reel: {output_path} ({format_bytes(downloaded)})")
+            return output_path
+        except requests.HTTPError:
+            raise
+        finally:
+            if displayed_progress:
+                print()
+            if partial_path.exists():
+                try:
+                    partial_path.unlink()
+                except OSError:
+                    print(f"Warning: Could not remove incomplete file: {partial_path}")
 
     def download_content(self, url):
-        try:
-            if not hasattr(self.L.context, 'username'):
-                if not self.login():
-                    return
+        shortcode = validate_reel_url(url)
+        if not shortcode:
+            print("Invalid Reel URL. Use an Instagram /reel/ or /reels/ link.")
+            return False
 
-            print("\n📥 Starting download...")
-            
-            time.sleep(random.uniform(2, 4))
-            
-            shortcode = self.extract_shortcode(url)
-            
-            # Use current working directory for downloads
-            download_path = Path.cwd()
-            
-            max_retries = 3
-            for attempt in range(max_retries):
-                try:
-                    post = instaloader.Post.from_shortcode(self.L.context, shortcode)
-                    print(f"⏳ Downloading: {post.title or 'Instagram Reel'}")
-                    
-                    # Get highest quality video URL
-                    if post.is_video:
-                        print("🔍 Analyzing available video qualities...")
-                        best_video_url = self.get_highest_quality_video_url(post)
-                        
-                        if best_video_url:
-                            print("🎯 Downloading in highest available quality...")
-                            # Download the highest quality video directly
-                            success = self._download_video_direct(best_video_url, post, download_path)
-                            
-                            # If direct download fails, try standard method as fallback
-                            if not success:
-                                print("🔄 Direct download failed, trying standard method...")
-                                self.L.download_post(post, target=str(download_path))
-                        else:
-                            print("📹 No high-quality URL found, using standard download method...")
-                            self.L.download_post(post, target=str(download_path))
-                    else:
-                        # For non-video content, use standard download
-                        print("📸 Downloading non-video content...")
-                        self.L.download_post(post, target=str(download_path))
-                    
-                    break
-                except instaloader.exceptions.InstaloaderException as e:
-                    if attempt == max_retries - 1:
-                        raise
-                    print(f"Retry attempt {attempt + 1}/{max_retries}")
-                    time.sleep(random.uniform(5, 10))
-            
-            # Clean up any metadata files in current directory
-            for file in Path.cwd().glob("*.txt"):
-                file.unlink()
-            
-            print(f"✅ Download completed! Saved in current directory: {Path.cwd()}")
-            
-            time.sleep(random.uniform(1, 2))
-            
-        except instaloader.exceptions.QueryReturnedNotFoundException:
-            print("❌ Reel not found. Please check the URL.")
-        except instaloader.exceptions.LoginRequiredException:
-            print("❌ Login required. Please try logging in again.")
-            if os.path.exists(self.session_file):
-                os.remove(self.session_file)
-            self.login()
-        except instaloader.exceptions.InstaloaderException as e:
-            print(f"❌ Download failed: {str(e)}")
-            if "429" in str(e):
-                print("⚠️  Rate limited. Please wait 5-10 minutes before trying again.")
-                time.sleep(random.uniform(300, 600))
-        except Exception as e:
-            print(f"❌ Error: {str(e)}")
+        try:
+            print("Checking Reel access...")
+            post = self.fetch_post(shortcode)
+            saved_path = self.download_video(post, shortcode)
+            return saved_path is not None
+        except instaloader.exceptions.InstaloaderException as error:
+            print(self.actionable_error(error))
+        except requests.HTTPError as error:
+            status = response_status(error)
+            if status == 429:
+                print(self.actionable_error(error))
+            elif status in (401, 403):
+                if self.authenticated:
+                    print("The saved session may have expired. Sign in again if you are authorized.")
+                else:
+                    print(f"Instagram requires authentication or denied access (HTTP {status}).")
+                self.authenticated = False
+                self.username = None
+                if self.login():
+                    try:
+                        post = self.fetch_post(shortcode)
+                        self.download_video(post, shortcode)
+                        return True
+                    except (
+                        instaloader.exceptions.InstaloaderException,
+                        requests.RequestException,
+                        OSError,
+                        ValueError,
+                        TypeError,
+                    ) as retry_error:
+                        print(self.actionable_error(retry_error))
+            else:
+                print(self.actionable_error(error))
+        except requests.RequestException as error:
+            print(self.actionable_error(error))
+        except PermissionError:
+            print(f"Permission denied writing to the current folder: {Path.cwd()}")
+        except OSError as error:
+            print(f"Could not save the Reel: {error}")
+        except ValueError as error:
+            print(str(error))
+        except (AttributeError, TypeError):
+            print("Instagram's Reel response changed or is incomplete. Update Instaloader and try again later.")
+        return False
+
 
 def main():
-    print("📸 Instagram Reels Downloader - MAXIMUM QUALITY")
-    print("=" * 60)
-    print("🎯 ALWAYS downloads in HIGHEST AVAILABLE QUALITY")
-    print("🔍 Comprehensive quality analysis and detection")
-    print("📊 Shows all available video qualities")
-    print("💾 Saves directly to current working directory")
-    print("🔄 Intelligent fallback mechanisms")
-    print("🔐 Enhanced authentication for premium access")
-    print("=" * 60)
-    
+    print("Instagram Reels downloader")
+    print("Use this only for Reels you own or have permission to save.")
     downloader = InstaDownloader()
-    
+
     while True:
         try:
-            url = input("\n📎 Paste Instagram Reels URL (or 'q' to quit): ").strip()
-            if url.lower() == 'q':
-                print("\n👋 Goodbye!")
-                break
-                
-            downloader.download_content(url)
-            print("\n" + "-" * 40)
-            
-        except KeyboardInterrupt:
-            print("\n\n👋 Goodbye!")
-            break
-        except Exception as e:
-            print(f"❌ Error: {str(e)}")
+            url = input("\nPaste a Reel URL (/reel/ or /reels/) or 'q' to quit: ").strip()
+        except EOFError:
+            print("\nGoodbye.")
+            return
+
+        if url.lower() == "q":
+            print("Goodbye.")
+            return
+        downloader.download_content(url)
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nDownload cancelled.")

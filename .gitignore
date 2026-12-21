@@ -1,0 +1,4 @@
+# Instagram session files contain authentication cookies.
+instagram_session_*.txt
+instagram_session_*.session
+reels-downloader/sessions/
