@@ -1,96 +1,50 @@
-"""
-Reliable command-line video downloader for YouTube and other yt-dlp sites.
+"""Reliable command-line video downloader for YouTube and other yt-dlp sites."""
 
-Examples:
-    python yt-video-downloader.py
-    python yt-video-downloader.py "https://..." --quality 1080
-    python yt-video-downloader.py "https://..." --quality audio-mp3 --playlist video
-"""
+from __future__ import annotations
 
 import argparse
-import os
-import platform
-import re
-import shutil
 import sys
 from pathlib import Path
 
 try:
     import yt_dlp
 except ImportError:
-    print("Missing dependency: yt-dlp.")
-    print("Install it with: python -m pip install -U yt-dlp")
-    sys.exit(1)
+    yt_dlp = None
+
+try:
+    from .common import (
+        QuietLogger,
+        ffmpeg_install_instructions,
+        find_ffmpeg,
+        is_http_url,
+        is_playlist_info,
+        normalize_url,
+        sanitize_filename,
+    )
+except ImportError:
+    from common import (
+        QuietLogger,
+        ffmpeg_install_instructions,
+        find_ffmpeg,
+        is_http_url,
+        is_playlist_info,
+        normalize_url,
+        sanitize_filename,
+    )
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+QUALITIES = ("best", "1080", "720", "480", "audio-mp3")
 
 
-def sanitize_filename(name):
-    """Remove characters that are unsafe in filenames."""
-    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", name)
-    clean = re.sub(r"\s+", " ", clean).strip(" .")
-    return clean or "download"
+def print_ffmpeg_instructions() -> None:
+    print("FFmpeg was not found.", file=sys.stderr)
+    print(ffmpeg_install_instructions(), file=sys.stderr)
+    print("Then close and reopen the terminal, or add FFmpeg's bin folder to PATH.", file=sys.stderr)
 
 
-def common_ffmpeg_locations():
-    """Return likely FFmpeg installation locations for the current OS."""
-    locations = []
-    env = os.environ
-
-    if platform.system() == "Windows":
-        locations.extend([
-            Path(env.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe",
-            Path(env.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages",
-            Path(env.get("USERPROFILE", "")) / "scoop" / "shims" / "ffmpeg.exe",
-            Path("C:/ffmpeg/bin/ffmpeg.exe"),
-            Path(env.get("ProgramFiles", "C:/Program Files")) / "ffmpeg" / "bin" / "ffmpeg.exe",
-        ])
-    else:
-        locations.extend([
-            Path("/opt/homebrew/bin/ffmpeg"),
-            Path("/usr/local/bin/ffmpeg"),
-            Path("/usr/bin/ffmpeg"),
-            Path("/snap/bin/ffmpeg"),
-        ])
-
-    return [path for path in locations if str(path) not in ("", ".")]
-
-
-def find_ffmpeg():
-    """Find FFmpeg on PATH or in common installation locations."""
-    from_path = shutil.which("ffmpeg")
-    if from_path:
-        return str(Path(from_path).resolve())
-
-    for location in common_ffmpeg_locations():
-        if location.is_dir():
-            matches = list(location.rglob("ffmpeg.exe"))
-            if matches:
-                return str(matches[0].resolve())
-        elif location.is_file():
-            return str(location.resolve())
-
-    return None
-
-
-def print_ffmpeg_instructions():
-    print("FFmpeg was not found.")
-    if platform.system() == "Windows":
-        print("Install it with: winget install Gyan.FFmpeg")
-        print("Then close and reopen the terminal, or add FFmpeg's bin folder to PATH.")
-    elif platform.system() == "Darwin":
-        print("Install it with: brew install ffmpeg")
-    else:
-        print("Install it with your package manager, for example:")
-        print("  Ubuntu/Debian: sudo apt install ffmpeg")
-        print("  Fedora: sudo dnf install ffmpeg")
-
-
-def classify_download_error(error):
-    message = str(error)
-    lower = message.lower()
-
+def classify_download_error(error: object) -> str:
+    lower = str(error).lower()
     if "network" in lower or "timed out" in lower or "connection" in lower:
         return "Network error: check your internet connection and try again."
     if "private" in lower:
@@ -103,71 +57,52 @@ def classify_download_error(error):
         return "The site requires sign-in or verification that this downloader cannot complete."
     if "ffmpeg" in lower:
         return "FFmpeg is missing or could not run. Install FFmpeg and try again."
-
     return "The download could not be completed. Check the URL and internet connection."
 
 
-class QuietLogger:
-    def debug(self, message):
-        pass
-
-    def info(self, message):
-        pass
-
-    def warning(self, message):
-        pass
-
-    def error(self, message):
-        pass
-
-
-def fetch_info(url, noplaylist=False):
+def fetch_info(url: str, noplaylist: bool = False, logger: QuietLogger | None = None) -> dict | None:
+    active_logger = logger or QuietLogger()
     options = {
         "noplaylist": noplaylist,
         "quiet": True,
         "no_warnings": True,
         "extract_flat": False,
         "ignoreerrors": False,
-        "logger": QuietLogger(),
+        "logger": active_logger,
     }
     with yt_dlp.YoutubeDL(options) as ydl:
         return ydl.extract_info(url, download=False)
 
 
-def is_playlist(info):
-    if not info:
-        return False
-    return info.get("_type") == "playlist" or bool(info.get("entries"))
-
-
-def choose_playlist_mode(info, args):
+def choose_playlist_mode(info: dict | None, args: argparse.Namespace) -> str:
     if args.playlist:
         return args.playlist
+    if not sys.stdin.isatty():
+        return "playlist"
 
     print("\nThis URL appears to be a playlist.")
     print("1. Download the entire playlist")
     print("2. Download only the linked video")
+    try:
+        choice = input("Choose 1 or 2 [1]: ").strip() or "1"
+    except EOFError:
+        return "playlist"
+    return "video" if choice == "2" else "playlist"
 
-    choice = input("Choose 1 or 2 [1]: ").strip() or "1"
-    if choice == "2":
-        return "video"
-    return "playlist"
 
-
-def available_heights(info):
+def available_heights(info: dict | None) -> list[int]:
     if not info:
         return []
     formats = info.get("formats") or []
     heights = {
-        int(formats_item["height"])
-        for formats_item in formats
-        if formats_item.get("height")
-        and formats_item.get("vcodec") not in (None, "none")
+        int(item["height"])
+        for item in formats
+        if item.get("height") and item.get("vcodec") not in (None, "none")
     }
     return sorted(heights, reverse=True)
 
 
-def quality_format(choice):
+def quality_format(choice: str) -> str:
     choices = {
         "1080": "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
         "720": "bestvideo[height<=720]+bestaudio/best[height<=720]",
@@ -178,13 +113,12 @@ def quality_format(choice):
     return choices.get(choice, choices["best"])
 
 
-def choose_quality(info, args):
+def choose_quality(info: dict | None, args: argparse.Namespace) -> str | None:
     if args.quality:
-        choice = args.quality
-        if choice not in ("best", "1080", "720", "480", "audio-mp3"):
-            print(f"Invalid quality '{choice}'.")
+        if args.quality not in QUALITIES:
+            print(f"Invalid quality '{args.quality}'.", file=sys.stderr)
             return None
-        return choice
+        return args.quality
 
     heights = available_heights(info)
     options = ["best"]
@@ -192,6 +126,9 @@ def choose_quality(info, args):
         if not heights or height in heights or any(h >= height for h in heights):
             options.append(str(height))
     options.append("audio-mp3")
+
+    if not sys.stdin.isatty():
+        return "best"
 
     print("\nChoose a download quality:")
     labels = {
@@ -204,7 +141,10 @@ def choose_quality(info, args):
     for index, option in enumerate(options, 1):
         print(f"{index}. {labels[option]}")
 
-    choice = input(f"Choose 1-{len(options)} [1]: ").strip()
+    try:
+        choice = input(f"Choose 1-{len(options)} [1]: ").strip()
+    except EOFError:
+        return "best"
     if not choice:
         return "best"
     try:
@@ -218,61 +158,91 @@ def choose_quality(info, args):
     return "best"
 
 
-def download_progress_hook(data):
-    if data["status"] == "downloading":
-        percent = data.get("_percent_str", "").strip()
-        speed = data.get("_speed_str", "").strip()
+def download_progress_hook(data: dict) -> None:
+    if data.get("status") == "downloading":
+        percent = (data.get("_percent_str") or "").strip()
+        speed = (data.get("_speed_str") or "").strip()
         if percent:
             print(f"\rDownloading: {percent} {speed}", end="", flush=True)
-    elif data["status"] == "finished":
+    elif data.get("status") == "finished":
         print("\nDownload complete. Processing file...")
 
 
-def build_output_template(output_dir, playlist_mode):
+def build_output_template(output_dir: Path, playlist_mode: str, is_audio: bool = False) -> str:
     if playlist_mode == "playlist":
         return str(output_dir / "%(playlist_index)03d - %(title)s.%(ext)s")
-    return str(output_dir / "%(title)s [%(height)sp].%(ext)s")
+    if is_audio:
+        return str(output_dir / "%(title)s.%(ext)s")
+    return str(output_dir / "%(title)s%(height& [{}p]|)s.%(ext)s")
 
 
-def download(url, quality, ffmpeg_path, output_dir, playlist_mode, noplaylist):
+def build_ydl_options(
+    quality: str,
+    ffmpeg_path: str,
+    output_dir: Path,
+    playlist_mode: str,
+    noplaylist: bool,
+    no_overwrites: bool,
+    logger: QuietLogger,
+) -> dict:
     is_audio = quality == "audio-mp3"
-    options = {
+    options: dict = {
         "format": quality_format(quality),
         "noplaylist": noplaylist,
         "ignoreerrors": False,
         "no_warnings": False,
+        "nooverwrites": no_overwrites,
+        "windowsfilenames": True,
+        "trim_file_name": 180,
         "concurrent_fragment_downloads": 1,
         "ffmpeg_location": ffmpeg_path,
-        "outtmpl": build_output_template(output_dir, playlist_mode),
+        "outtmpl": build_output_template(output_dir, playlist_mode, is_audio=is_audio),
         "progress_hooks": [download_progress_hook],
-        "logger": QuietLogger(),
+        "logger": logger,
     }
-
     if is_audio:
-        options["postprocessors"] = [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "192",
-        }]
-        options["outtmpl"] = str(output_dir / "%(title)s.%(ext)s")
-        if playlist_mode == "playlist":
-            options["outtmpl"] = str(output_dir / "%(playlist_index)03d - %(title)s.%(ext)s")
+        options["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ]
+    return options
 
+
+def download(
+    url: str,
+    quality: str,
+    ffmpeg_path: str,
+    output_dir: Path,
+    playlist_mode: str,
+    noplaylist: bool,
+    no_overwrites: bool = False,
+) -> None:
+    logger = QuietLogger()
+    options = build_ydl_options(
+        quality=quality,
+        ffmpeg_path=ffmpeg_path,
+        output_dir=output_dir,
+        playlist_mode=playlist_mode,
+        noplaylist=noplaylist,
+        no_overwrites=no_overwrites,
+        logger=logger,
+    )
     with yt_dlp.YoutubeDL(options) as ydl:
-        ydl.download([url])
+        result = ydl.download([url])
+        if result:
+            raise yt_dlp.utils.DownloadError(logger.last_error or "Download failed")
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Download a video or playlist.")
     parser.add_argument("url", nargs="?", help="Video or playlist URL")
-    parser.add_argument(
-        "--quality",
-        choices=["best", "1080", "720", "480", "audio-mp3"],
-        help="Preferred quality",
-    )
+    parser.add_argument("--quality", choices=QUALITIES, help="Preferred quality")
     parser.add_argument(
         "--playlist",
-        choices=["playlist", "video"],
+        choices=("playlist", "video"),
         help="For playlists: download the whole playlist or only the linked video",
     )
     parser.add_argument(
@@ -281,38 +251,55 @@ def parse_args():
         default=SCRIPT_DIR,
         help="Output folder (default: folder containing this script)",
     )
-    return parser, parser.parse_args()
+    parser.add_argument(
+        "--no-overwrites",
+        action="store_true",
+        help="Skip files that already exist in the output folder",
+    )
+    return parser.parse_args(argv)
 
 
-def main():
-    parser, args = parse_args()
-    url = args.url.strip() if args.url else input("Enter the video or playlist URL: ").strip()
-
-    if not url:
-        print("No URL was entered.")
+def main(argv: list[str] | None = None) -> int:
+    if yt_dlp is None:
+        print("Missing dependency: yt-dlp.", file=sys.stderr)
+        print("Install it with: python -m pip install -U yt-dlp", file=sys.stderr)
         return 1
 
-    ffmpeg_path = find_ffmpeg()
+    args = parse_args(argv)
+    if args.url:
+        raw_url = args.url
+    else:
+        try:
+            raw_url = input("Enter the video or playlist URL: ")
+        except EOFError:
+            print("No URL was entered.", file=sys.stderr)
+            return 1
+
+    url = normalize_url(raw_url)
+    if not url or not is_http_url(url):
+        print("No valid HTTP(S) URL was entered.", file=sys.stderr)
+        return 1
+
+    ffmpeg_path = find_ffmpeg(SCRIPT_DIR)
     if not ffmpeg_path:
         print_ffmpeg_instructions()
         return 1
 
+    info_logger = QuietLogger()
     try:
         print("\nFetching video information...")
-        info = fetch_info(url, noplaylist=False)
-
+        info = fetch_info(url, noplaylist=False, logger=info_logger)
         if not info:
-            print("Could not read information for this URL.")
+            print("Could not read information for this URL.", file=sys.stderr)
             return 1
 
         playlist_mode = "video"
         noplaylist = True
-        if is_playlist(info):
+        if is_playlist_info(info):
             playlist_mode = choose_playlist_mode(info, args)
             noplaylist = playlist_mode == "video"
-
             if playlist_mode == "playlist":
-                playlist_title = sanitize_filename(info.get("title") or "Playlist")
+                playlist_title = sanitize_filename(info.get("title") or "Playlist", fallback="Playlist")
                 output_dir = args.output.expanduser().resolve() / playlist_title
             else:
                 output_dir = args.output.expanduser().resolve()
@@ -321,7 +308,7 @@ def main():
 
         quality_info = info
         entries = info.get("entries")
-        if is_playlist(info) and entries:
+        if is_playlist_info(info) and entries:
             for entry in entries:
                 if entry:
                     quality_info = entry
@@ -340,35 +327,34 @@ def main():
         output_dir.mkdir(parents=True, exist_ok=True)
         print(f"\nSaving to: {output_dir}")
         print("Starting download...")
-
         download(
-            url,
-            quality,
-            ffmpeg_path,
-            output_dir,
-            playlist_mode,
-            noplaylist,
+            url=url,
+            quality=quality,
+            ffmpeg_path=ffmpeg_path,
+            output_dir=output_dir,
+            playlist_mode=playlist_mode,
+            noplaylist=noplaylist,
+            no_overwrites=args.no_overwrites,
         )
         print("\nFinished successfully.")
         return 0
-
     except yt_dlp.utils.UnsupportedError:
-        print("This URL is not supported or the link is invalid.")
+        print("This URL is not supported or the link is invalid.", file=sys.stderr)
         return 1
     except yt_dlp.utils.DownloadError as error:
-        print(classify_download_error(error))
+        print(classify_download_error(info_logger.last_error or error), file=sys.stderr)
         return 1
     except (TimeoutError, ConnectionError, OSError) as error:
-        print(f"Network or file error: {error}")
+        print(f"Network or file error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("\nDownload cancelled.")
+        print("\nDownload cancelled.", file=sys.stderr)
         return 130
     except Exception as error:
         if getattr(error, "name", "") in ("network", "NetworkError"):
-            print("Network error: check your internet connection and try again.")
+            print("Network error: check your internet connection and try again.", file=sys.stderr)
         else:
-            print(classify_download_error(error))
+            print(classify_download_error(error), file=sys.stderr)
         return 1
 
 

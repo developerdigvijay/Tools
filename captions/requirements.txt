@@ -1,7 +1,7 @@
-flask
-openai-whisper
-ffmpeg
-indic-transliteration
-googletrans==4.0.0-rc1
-werkzeug
-srt
+# Original caption web app. OpenAI Whisper also needs ffmpeg on PATH.
+Flask>=3.1.2,<4
+Werkzeug>=3.1.3,<4
+openai-whisper==20250625
+torch>=2.9,<3
+indic-transliteration>=2.3.60,<3
+srt>=3.5.3,<4

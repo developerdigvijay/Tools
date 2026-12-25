@@ -1,25 +1,42 @@
 """Download Instagram Reels with Instaloader and streamed HTTP downloads."""
 
+from __future__ import annotations
+
+import argparse
+import csv
 import getpass
+import io
 import os
 import platform
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
+
+try:
+    from .common import sanitize_filename
+except ImportError:
+    from common import sanitize_filename
 
 try:
     import instaloader
     import requests
 except ImportError as error:
     requirements = Path(__file__).resolve().with_name("requirements.txt")
-    print(f"Missing dependency: {error.name}. Install requirements with:")
-    print(f'python -m pip install -r "{requirements}"')
+    print(f"Missing dependency: {error.name}. Install requirements with:", file=sys.stderr)
+    print(f'python -m pip install -r "{requirements}"', file=sys.stderr)
     sys.exit(1)
 
 
-def get_session_directory():
+CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+UNSATISFIED_RANGE_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
+
+
+def get_session_directory() -> Path:
     if platform.system() == "Windows":
         root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     elif platform.system() == "Darwin":
@@ -29,9 +46,80 @@ def get_session_directory():
     return root / "reels-downloader" / "sessions"
 
 
-def validate_reel_url(url):
+def _is_under_user_profile(path: Path) -> bool:
     try:
-        parsed = urlparse(url.strip())
+        resolved = path.resolve()
+    except OSError:
+        return False
+    roots = [Path.home()]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        roots.append(Path(local_app_data))
+    for root in roots:
+        try:
+            resolved.relative_to(root.resolve())
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _current_windows_sid() -> str | None:
+    whoami = shutil.which("whoami")
+    if not whoami:
+        return None
+    try:
+        result = subprocess.run(
+            [whoami, "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        rows = list(csv.reader(io.StringIO(result.stdout.strip())))
+    except csv.Error:
+        return None
+    if not rows or len(rows[0]) < 2:
+        return None
+    sid = rows[0][1].strip()
+    return sid if sid.startswith("S-1-") else None
+
+
+def _restrict_windows_acl(path: Path, directory: bool = False) -> bool:
+    icacls = shutil.which("icacls")
+    sid = _current_windows_sid()
+    if not icacls or not sid:
+        return False
+    grant_suffix = ":(OI)(CI)F" if directory else ":F"
+    command = [
+        icacls,
+        str(path),
+        "/inheritance:r",
+        "/grant:r",
+        f"*{sid}{grant_suffix}",
+        f"*S-1-5-18{grant_suffix}",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def validate_reel_url(url: str) -> str | None:
+    try:
+        parsed = urlparse((url or "").strip())
     except ValueError:
         return None
 
@@ -50,7 +138,7 @@ def validate_reel_url(url):
     return shortcode
 
 
-def format_bytes(value):
+def format_bytes(value: float) -> str:
     size = float(value)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024 or unit == "TB":
@@ -59,13 +147,64 @@ def format_bytes(value):
     return f"{size:.1f} TB"
 
 
-def response_status(error):
+def response_status(error: object) -> int | None:
     response = getattr(error, "response", None)
     return getattr(response, "status_code", None) or getattr(error, "status_code", None)
 
 
+def commit_non_overwriting(partial_path: Path, base_path: Path) -> Path:
+    """Atomically move partial_path to an unused filename without overwriting existing files."""
+    index = 0
+    while True:
+        candidate = (
+            base_path
+            if index == 0
+            else base_path.with_name(f"{base_path.stem} ({index}){base_path.suffix}")
+        )
+        try:
+            os.link(partial_path, candidate)
+            partial_path.unlink(missing_ok=True)
+            return candidate
+        except FileExistsError:
+            index += 1
+            continue
+        except OSError:
+            # Fallback for filesystems that do not support hard links (e.g. FAT32/exFAT).
+            try:
+                with partial_path.open("rb") as src, candidate.open("xb") as dst:
+                    try:
+                        shutil.copyfileobj(src, dst)
+                        dst.flush()
+                    except BaseException:
+                        dst.close()
+                        candidate.unlink(missing_ok=True)
+                        raise
+            except FileExistsError:
+                index += 1
+                continue
+            partial_path.unlink(missing_ok=True)
+            return candidate
+
+
+def _parse_content_range(header: str) -> tuple[int, int, int | None] | None:
+    match = CONTENT_RANGE_RE.match((header or "").strip())
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = None if match.group(3) == "*" else int(match.group(3))
+    return start, end, total
+
+
+def _parse_unsatisfied_total(header: str) -> int | None:
+    match = UNSATISFIED_RANGE_RE.match((header or "").strip())
+    return int(match.group(1)) if match else None
+
+
 class InstaDownloader:
-    def __init__(self):
+    def __init__(self, output_dir: Path | None = None, resume: bool = False):
+        self.output_dir = (output_dir or Path.cwd()).expanduser().resolve()
+        self.resume = bool(resume)
         self.loader = instaloader.Instaloader(
             download_videos=False,
             download_video_thumbnails=False,
@@ -79,12 +218,20 @@ class InstaDownloader:
             quiet=True,
             download_pictures=False,
         )
-        self.session_dir = get_session_directory()
-        self.username = None
+        self.session_dir: Path | None = get_session_directory()
+        self.acl_verified = False
+        self.username: str | None = None
         self.authenticated = False
         try:
             self.session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if not self._restrict_permissions(self.session_dir, directory=True):
+            if self._restrict_permissions(self.session_dir, directory=True):
+                self.acl_verified = True
+            elif os.name == "nt" and _is_under_user_profile(self.session_dir):
+                print(
+                    f"Warning: Could not tighten Windows ACLs for {self.session_dir}; "
+                    "relying on default user-profile permissions."
+                )
+            else:
                 self.session_dir = None
                 print("Private session storage is unavailable; public Reels can still be tried.")
         except OSError:
@@ -93,9 +240,9 @@ class InstaDownloader:
         self.validate_saved_session_files()
 
     @staticmethod
-    def _restrict_permissions(path, directory=False):
+    def _restrict_permissions(path: Path, directory: bool = False) -> bool:
         if os.name == "nt":
-            return True
+            return _restrict_windows_acl(path, directory=directory)
         try:
             os.chmod(path, 0o700 if directory else 0o600)
             return True
@@ -103,7 +250,7 @@ class InstaDownloader:
             print(f"Warning: Could not restrict permissions for {path}.")
             return False
 
-    def validate_saved_session_files(self):
+    def validate_saved_session_files(self) -> None:
         if self.session_dir is None:
             return
         for session_file in self.session_dir.glob("instagram_session_*.session"):
@@ -114,22 +261,27 @@ class InstaDownloader:
                 with session_file.open("rb"):
                     pass
                 if not self._restrict_permissions(session_file):
-                    continue
+                    if not (os.name == "nt" and _is_under_user_profile(session_file)):
+                        continue
+                    print(
+                        f"Warning: Windows ACLs could not be tightened for {session_file.name}; "
+                        "relying on default user-profile permissions."
+                    )
                 username = session_file.stem.replace("instagram_session_", "", 1)
                 print(f"Saved session found: {username}")
             except OSError:
                 print(f"Saved session file cannot be read: {session_file.name}")
 
     @staticmethod
-    def _safe_username(username):
+    def _safe_username(username: str) -> str:
         return re.sub(r"[^A-Za-z0-9._-]", "_", username)
 
-    def _session_path(self, username):
+    def _session_path(self, username: str) -> Path:
         if self.session_dir is None:
             raise OSError("Private session storage is unavailable.")
         return self.session_dir / f"instagram_session_{self._safe_username(username)}.session"
 
-    def _legacy_session_paths(self, username):
+    def _legacy_session_paths(self, username: str) -> list[Path]:
         file_name = f"instagram_session_{self._safe_username(username)}.txt"
         locations = {
             Path.cwd() / file_name,
@@ -137,7 +289,7 @@ class InstaDownloader:
         }
         return [location for location in locations if location.is_file()]
 
-    def _test_saved_session(self, username):
+    def _test_saved_session(self, username: str) -> bool | None:
         new_session = self._session_path(username) if self.session_dir else None
         candidates = (
             ([new_session] if new_session.is_file() else [])
@@ -146,7 +298,8 @@ class InstaDownloader:
         ) + self._legacy_session_paths(username)
         for session_file in candidates:
             try:
-                if not self._restrict_permissions(session_file):
+                restricted = self._restrict_permissions(session_file)
+                if not restricted and not (os.name == "nt" and _is_under_user_profile(session_file)):
                     continue
                 self.loader.load_session_from_file(username, str(session_file))
                 logged_in_as = self.loader.context.test_login()
@@ -169,9 +322,11 @@ class InstaDownloader:
                                 print("The old session file could not be removed; delete it manually when safe.")
                     else:
                         print("Using the existing session without moving it to private config storage.")
-                else:
-                    if not self._restrict_permissions(session_file):
-                        return False
+                elif not restricted:
+                    print(
+                        f"Warning: Windows ACLs could not be tightened for {session_file.name}; "
+                        "relying on default user-profile permissions."
+                    )
                 print(f"Reusing saved session for {username}.")
                 return True
             except (OSError, ValueError, instaloader.exceptions.InstaloaderException) as error:
@@ -183,17 +338,26 @@ class InstaDownloader:
                 continue
         return False
 
-    def _save_session(self):
+    def _save_session(self) -> None:
+        if self.username is None:
+            raise OSError("No active username for session storage.")
         session_file = self._session_path(self.username)
         self.loader.save_session_to_file(str(session_file))
-        if not self._restrict_permissions(session_file):
-            try:
-                session_file.unlink()
-            except OSError:
-                print(f"Warning: Remove the unsecured session file manually: {session_file}")
-            raise OSError("Session file permissions could not be restricted.")
+        if self._restrict_permissions(session_file):
+            return
+        if os.name == "nt" and _is_under_user_profile(session_file):
+            print(
+                f"Warning: Windows ACLs could not be tightened for {session_file.name}; "
+                "relying on default user-profile permissions."
+            )
+            return
+        try:
+            session_file.unlink()
+        except OSError:
+            print(f"Warning: Remove the unsecured session file manually: {session_file}")
+        raise OSError("Session file permissions could not be restricted.")
 
-    def login(self):
+    def login(self) -> bool:
         try:
             username = input("Instagram username (press Enter to cancel): ").strip()
         except EOFError:
@@ -245,10 +409,10 @@ class InstaDownloader:
         except OSError:
             print("Login succeeded, but the session could not be saved securely.")
         else:
-            print(f"Login successful. Session saved in your private config folder.")
+            print("Login successful. Session saved in your private config folder.")
         return True
 
-    def actionable_error(self, error):
+    def actionable_error(self, error: object) -> str:
         status = response_status(error)
         message = str(error).lower()
 
@@ -282,7 +446,7 @@ class InstaDownloader:
             return "Instagram returned HTTP 403. Access is denied; the Reel may be private or restricted."
         return "Instagram could not provide this Reel. Check the link, account access, and try again later."
 
-    def fetch_post(self, shortcode):
+    def fetch_post(self, shortcode: str):
         try:
             return instaloader.Post.from_shortcode(self.loader.context, shortcode)
         except instaloader.exceptions.LoginRequiredException:
@@ -298,23 +462,30 @@ class InstaDownloader:
                 raise
             return instaloader.Post.from_shortcode(self.loader.context, shortcode)
 
-    @staticmethod
-    def make_output_path(post, shortcode):
+    def make_output_path(self, post, shortcode: str, output_dir: Path | None = None) -> Path:
+        target_dir = (output_dir or self.output_dir).expanduser().resolve()
         caption = (getattr(post, "caption", None) or "").splitlines()
-        title = caption[0] if caption else ""
-        title = re.sub(r"[^\w.-]+", "-", title, flags=re.UNICODE).strip("-.")[:60]
-        stem = f"{title}-{shortcode}" if title else f"instagram_reel_{shortcode}"
-        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")
-        base_path = Path.cwd() / f"{stem}.mp4"
-        candidate = base_path
-        index = 1
-        while candidate.exists():
-            candidate = base_path.with_name(f"{base_path.stem} ({index}){base_path.suffix}")
-            index += 1
-        return candidate
+        raw_title = caption[0] if caption else ""
+        title = re.sub(r"[^\w.-]+", "-", raw_title, flags=re.UNICODE).strip("-.")[:60]
+        raw_stem = f"{title}-{shortcode}" if title else f"instagram_reel_{shortcode}"
+        stem = sanitize_filename(
+            raw_stem,
+            fallback=f"instagram_reel_{sanitize_filename(shortcode, fallback='reel', replacement='_', max_length=64)}",
+            replacement="_",
+            max_length=120,
+        )
+        return target_dir / f"{stem}.mp4"
+
+    def _partial_path(self, shortcode: str, output_dir: Path) -> Path:
+        safe_code = sanitize_filename(shortcode, fallback="reel", replacement="_", max_length=64)
+        if self.resume:
+            return output_dir / f"instagram_reel_{safe_code}.mp4.part"
+        fd, name = tempfile.mkstemp(dir=output_dir, prefix=f".{safe_code}_", suffix=".part")
+        os.close(fd)
+        return Path(name)
 
     @staticmethod
-    def _show_progress(downloaded, total, started, last_update, force=False):
+    def _show_progress(downloaded: int, total: int, started: float, last_update: float, force: bool = False) -> float:
         now = time.monotonic()
         if not force and now - last_update < 0.15:
             return last_update
@@ -340,32 +511,69 @@ class InstaDownloader:
         print(message, end="", flush=True)
         return now
 
-    def download_video(self, post, shortcode):
+    def download_video(self, post, shortcode: str) -> Path:
         if not getattr(post, "is_video", False):
             raise ValueError("This Reel does not contain a downloadable video.")
         video_url = getattr(post, "video_url", None)
         if not video_url:
             raise ValueError("Instagram did not provide a video URL for this Reel.")
 
-        output_path = self.make_output_path(post, shortcode)
-        partial_path = output_path.with_suffix(output_path.suffix + ".part")
-        downloaded = 0
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        base_output_path = self.make_output_path(post, shortcode, self.output_dir)
+        partial_path = self._partial_path(shortcode, self.output_dir)
+        existing_bytes = partial_path.stat().st_size if (self.resume and partial_path.is_file()) else 0
+        headers = {"Range": f"bytes={existing_bytes}-"} if existing_bytes > 0 else {}
+        downloaded = existing_bytes
         total = 0
         started = time.monotonic()
         last_update = 0.0
         displayed_progress = False
+        keep_partial = self.resume
 
         try:
-            with requests.get(video_url, stream=True, timeout=(15, 60)) as response:
+            with requests.get(video_url, headers=headers, stream=True, timeout=(15, 60)) as response:
                 status = response.status_code
-                if status >= 400:
-                    response.raise_for_status()
-                try:
-                    total = int(response.headers.get("Content-Length", "0"))
-                except (TypeError, ValueError):
-                    total = 0
+                if status == 416 and existing_bytes > 0:
+                    unsatisfied_total = _parse_unsatisfied_total(response.headers.get("Content-Range", ""))
+                    if unsatisfied_total == existing_bytes:
+                        saved_path = commit_non_overwriting(partial_path, base_output_path)
+                        keep_partial = False
+                        print(f"Resumed Reel already complete: {saved_path} ({format_bytes(existing_bytes)})")
+                        return saved_path
+                    keep_partial = False
+                    raise ValueError("Saved partial file does not match the remote Reel. Retry without --resume.")
 
-                with partial_path.open("wb") as output_file:
+                if status >= 400:
+                    if status in (400, 404, 410):
+                        keep_partial = False
+                    response.raise_for_status()
+
+                mode = "wb"
+                if status == 206 and existing_bytes > 0:
+                    content_range = _parse_content_range(response.headers.get("Content-Range", ""))
+                    if content_range and content_range[0] == existing_bytes:
+                        mode = "ab"
+                        total = content_range[2] or 0
+                        print(f"Resuming from {format_bytes(existing_bytes)}...")
+                    else:
+                        downloaded = 0
+                        total = 0
+                else:
+                    downloaded = 0
+                    try:
+                        total = int(response.headers.get("Content-Length", "0"))
+                    except (TypeError, ValueError):
+                        total = 0
+
+                if not total:
+                    try:
+                        chunk_len = int(response.headers.get("Content-Length", "0"))
+                        if chunk_len > 0:
+                            total = downloaded + chunk_len
+                    except (TypeError, ValueError):
+                        total = 0
+
+                with partial_path.open(mode) as output_file:
                     for chunk in response.iter_content(chunk_size=64 * 1024):
                         if not chunk:
                             continue
@@ -377,24 +585,37 @@ class InstaDownloader:
                         displayed_progress = True
 
             if downloaded == 0:
+                keep_partial = False
                 raise OSError("The response did not contain any video data.")
-            partial_path.replace(output_path)
+            saved_path = commit_non_overwriting(partial_path, base_output_path)
+            keep_partial = False
             self._show_progress(downloaded, total, started, last_update, force=True)
             displayed_progress = True
-            print(f"\nSaved Reel: {output_path} ({format_bytes(downloaded)})")
-            return output_path
-        except requests.HTTPError:
+            print(f"\nSaved Reel: {saved_path} ({format_bytes(downloaded)})")
+            return saved_path
+        except KeyboardInterrupt:
+            if keep_partial and partial_path.exists():
+                print(f"\nPaused partial download at {partial_path}. Rerun with --resume to continue.")
+            raise
+        except requests.HTTPError as error:
+            status = response_status(error)
+            if status not in (429, 500, 502, 503, 504):
+                keep_partial = False
+            raise
+        except requests.RequestException:
+            if keep_partial and partial_path.exists():
+                print(f"\nKept partial download at {partial_path}. Rerun with --resume to continue.")
             raise
         finally:
             if displayed_progress:
                 print()
-            if partial_path.exists():
+            if not keep_partial and partial_path.exists():
                 try:
                     partial_path.unlink()
                 except OSError:
                     print(f"Warning: Could not remove incomplete file: {partial_path}")
 
-    def download_content(self, url):
+    def download_content(self, url: str) -> bool:
         shortcode = validate_reel_url(url)
         if not shortcode:
             print("Invalid Reel URL. Use an Instagram /reel/ or /reels/ link.")
@@ -436,7 +657,7 @@ class InstaDownloader:
         except requests.RequestException as error:
             print(self.actionable_error(error))
         except PermissionError:
-            print(f"Permission denied writing to the current folder: {Path.cwd()}")
+            print(f"Permission denied writing to: {self.output_dir}")
         except OSError as error:
             print(f"Could not save the Reel: {error}")
         except ValueError as error:
@@ -446,26 +667,49 @@ class InstaDownloader:
         return False
 
 
-def main():
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Download Instagram Reels.")
+    parser.add_argument("--url", help="Instagram Reel URL (/reel/ or /reels/)")
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path.cwd(),
+        help="Output folder (default: current directory)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Keep and resume interrupted .part files with HTTP Range requests",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     print("Instagram Reels downloader")
     print("Use this only for Reels you own or have permission to save.")
-    downloader = InstaDownloader()
+    downloader = InstaDownloader(output_dir=args.output, resume=args.resume)
+
+    if args.url is not None:
+        return 0 if downloader.download_content(args.url) else 1
 
     while True:
         try:
             url = input("\nPaste a Reel URL (/reel/ or /reels/) or 'q' to quit: ").strip()
         except EOFError:
             print("\nGoodbye.")
-            return
+            return 0
 
         if url.lower() == "q":
             print("Goodbye.")
-            return
+            return 0
         downloader.download_content(url)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         print("\nDownload cancelled.")
+        sys.exit(130)

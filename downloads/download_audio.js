@@ -7,6 +7,97 @@ const readline = require("readline");
 const cliProgress = require("cli-progress");
 const YTDlpWrap = require("yt-dlp-wrap").default;
 
+const MAX_STDERR_BYTES = 16 * 1024;
+const VALID_BITRATES = new Set(["128", "192", "256", "320"]);
+const WINDOWS_RESERVED_NAMES = new Set([
+  "CON", "PRN", "AUX", "NUL",
+  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
+]);
+
+function usageText() {
+  return [
+    "Usage: node download_audio.js [url] [options]",
+    "",
+    "Options:",
+    "  -o, --output <dir>       Output directory (default: downloads/output)",
+    "  -n, --name <filename>    Custom MP3 filename for single-video downloads",
+    "      --bitrate <kbps>     Audio bitrate: 128, 192, 256, or 320 (default: best VBR)",
+    "      --playlist           Download the entire playlist",
+    "      --no-playlist        Download only the linked video",
+    "  -h, --help               Show this help message",
+  ].join("\n");
+}
+
+function parseArgs(argv) {
+  const options = {
+    url: null,
+    outputDir: path.resolve(__dirname, "output"),
+    outputName: null,
+    bitrate: null,
+    playlistMode: null,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      options.help = true;
+      continue;
+    }
+    if (arg === "--playlist") {
+      if (options.playlistMode === "video") {
+        throw new Error("Cannot combine --playlist and --no-playlist.");
+      }
+      options.playlistMode = "playlist";
+      continue;
+    }
+    if (arg === "--no-playlist") {
+      if (options.playlistMode === "playlist") {
+        throw new Error("Cannot combine --playlist and --no-playlist.");
+      }
+      options.playlistMode = "video";
+      continue;
+    }
+    if (arg === "-o" || arg === "--output") {
+      const value = argv[i + 1];
+      if (!value) {
+        throw new Error(`Missing directory value for ${arg}.`);
+      }
+      options.outputDir = path.resolve(value);
+      i += 1;
+      continue;
+    }
+    if (arg === "-n" || arg === "--name") {
+      const value = argv[i + 1];
+      if (!value) {
+        throw new Error(`Missing filename value for ${arg}.`);
+      }
+      options.outputName = value;
+      i += 1;
+      continue;
+    }
+    if (arg === "--bitrate") {
+      const value = argv[i + 1];
+      if (!value || !VALID_BITRATES.has(value)) {
+        throw new Error("Bitrate must be one of: 128, 192, 256, 320.");
+      }
+      options.bitrate = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+    if (options.url !== null) {
+      throw new Error(`Unexpected extra argument: ${arg}`);
+    }
+    options.url = arg;
+  }
+
+  return options;
+}
+
 function askQuestion(rl, question) {
   return new Promise((resolve, reject) => {
     const handleClose = () => reject(new Error("Input closed before an answer was provided."));
@@ -132,6 +223,16 @@ function ffmpegInstallInstructions() {
   return "Install FFmpeg with your package manager, for example: sudo apt install ffmpeg";
 }
 
+function ytDlpInstallInstructions() {
+  if (process.platform === "win32") {
+    return "Install yt-dlp with: python -m pip install -U yt-dlp (or winget install yt-dlp.yt-dlp)";
+  }
+  if (process.platform === "darwin") {
+    return "Install yt-dlp with: brew install yt-dlp (or python3 -m pip install -U yt-dlp)";
+  }
+  return "Install yt-dlp with: python3 -m pip install -U yt-dlp";
+}
+
 function youtubeDlpCachePath() {
   let cacheRoot;
   if (process.platform === "win32") {
@@ -145,28 +246,23 @@ function youtubeDlpCachePath() {
   return path.join(cacheRoot, "youtube-audio-downloader", binaryName);
 }
 
-async function ensureYtDlp() {
-  const fromPath = findOnPath("yt-dlp");
+function findYtDlp(options = {}) {
+  const pathFinder = options.findOnPath || findOnPath;
+  const executableCheck = options.isExecutable || isExecutable;
+  const cachePath = options.cachePath || youtubeDlpCachePath();
+
+  const fromPath = pathFinder("yt-dlp");
   if (fromPath) {
     return fromPath;
   }
-
-  const cachedBinary = youtubeDlpCachePath();
-  if (isExecutable(cachedBinary)) {
-    return cachedBinary;
+  if (executableCheck(cachePath)) {
+    return cachePath;
   }
-
-  console.log("yt-dlp was not found on PATH. Downloading the latest binary from GitHub...");
-  fs.mkdirSync(path.dirname(cachedBinary), { recursive: true });
-  await YTDlpWrap.downloadFromGithub(cachedBinary);
-  if (!isExecutable(cachedBinary)) {
-    throw new Error("yt-dlp download completed, but the binary could not be run.");
-  }
-  return cachedBinary;
+  throw new Error(`yt-dlp was not found. ${ytDlpInstallInstructions()}`);
 }
 
 function normalizeYoutubeUrl(value) {
-  const trimmed = value.trim();
+  const trimmed = String(value || "").trim();
   if (!trimmed) {
     return null;
   }
@@ -200,19 +296,45 @@ function normalizeYoutubeUrl(value) {
   if (parsed.pathname === "/playlist") {
     return parsed.searchParams.has("list") ? parsed.toString() : null;
   }
-  if (parsed.pathname.startsWith("/shorts/")) {
+  if (parsed.pathname.startsWith("/shorts/") || parsed.pathname.startsWith("/live/")) {
     return parsed.pathname.split("/").filter(Boolean).length >= 2 ? parsed.toString() : null;
   }
   return parsed.searchParams.has("list") ? parsed.toString() : null;
 }
 
+function isPlaylistUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.pathname === "/playlist" || parsed.searchParams.has("list");
+  } catch {
+    return false;
+  }
+}
+
+function isPurePlaylistUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.pathname === "/playlist" && parsed.searchParams.has("list");
+  } catch {
+    return false;
+  }
+}
+
 function safeMp3Name(value) {
-  const baseName = path.basename(value.trim())
+  const raw = String(value || "").trim();
+  const baseName = raw.split(/[\\/]/).pop()
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
     .replace(/[. ]+$/g, "")
     .trim();
-  const nameWithoutExtension = baseName.replace(/\.[^.]+$/, "");
-  return `${nameWithoutExtension || "audio"}.mp3`;
+  let stem = baseName.replace(/\.[^.]+$/, "").replace(/[. ]+$/g, "").trim() || "audio";
+  if (stem.length > 180) {
+    stem = stem.slice(0, 180).replace(/[. ]+$/g, "").trim() || "audio";
+  }
+  const firstLabel = stem.split(".", 1)[0].trim().toUpperCase();
+  if (WINDOWS_RESERVED_NAMES.has(firstLabel)) {
+    stem = `_${stem}`;
+  }
+  return `${stem}.mp3`;
 }
 
 function availableOutputPath(outputDir, requestedName) {
@@ -228,6 +350,9 @@ function availableOutputPath(outputDir, requestedName) {
 
 function readableDownloadError(error) {
   const message = String(error && error.message ? error.message : error).toLowerCase();
+  if (message.includes("yt-dlp was not found")) {
+    return error.message;
+  }
   if (message.includes("input closed")) {
     return "No input was received. Run the command again when ready.";
   }
@@ -247,13 +372,58 @@ function readableDownloadError(error) {
   if (message.includes("enoent") || message.includes("spawn")) {
     return "Could not start yt-dlp or FFmpeg. Check that the binaries are installed and accessible.";
   }
+  if (message.includes("ffmpeg") || message.includes("postprocessing")) {
+    return "FFmpeg could not convert the audio. Check that FFmpeg is installed and accessible.";
+  }
   return "The audio download failed. Check the URL and try again.";
+}
+
+function appendBounded(buffer, chunk) {
+  const next = buffer + String(chunk || "");
+  if (next.length <= MAX_STDERR_BYTES) {
+    return next;
+  }
+  return next.slice(next.length - MAX_STDERR_BYTES);
 }
 
 function runYtDlp(wrap, args, progressBar) {
   return new Promise((resolve, reject) => {
-    const process = wrap.exec(args);
-    process.on("progress", (progress) => {
+    const ytDlpJob = wrap.exec(args);
+    let stderrData = "";
+    let emittedError = null;
+    let settled = false;
+
+    const finishError = (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const baseMessage = err && err.message ? err.message : String(err || "yt-dlp failed");
+      const trimmedStderr = stderrData.trim();
+      const combined = trimmedStderr && !baseMessage.includes(trimmedStderr)
+        ? `${baseMessage}\n${trimmedStderr}`
+        : baseMessage;
+      reject(new Error(combined));
+    };
+
+    const finishSuccess = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve();
+    };
+
+    if (ytDlpJob.ytDlpProcess && ytDlpJob.ytDlpProcess.stderr) {
+      ytDlpJob.ytDlpProcess.stderr.on("data", (chunk) => {
+        stderrData = appendBounded(stderrData, chunk);
+      });
+    }
+
+    ytDlpJob.on("progress", (progress) => {
+      if (!progressBar) {
+        return;
+      }
       const percent = Number.isFinite(progress.percent)
         ? Math.max(0, Math.min(100, progress.percent))
         : 0;
@@ -262,46 +432,88 @@ function runYtDlp(wrap, args, progressBar) {
         eta: progress.eta || "--",
       });
     });
-    process.once("error", reject);
-    process.once("close", (code) => {
+
+    ytDlpJob.once("error", (error) => {
+      emittedError = error;
+      finishError(error);
+    });
+
+    ytDlpJob.once("close", (code) => {
       if (code === 0) {
-        resolve();
+        finishSuccess();
       } else {
-        reject(new Error(`yt-dlp exited with status ${code}`));
+        const message = emittedError
+          ? emittedError.message
+          : `yt-dlp exited with status ${code}`;
+        finishError(new Error(message));
       }
     });
   });
 }
 
-async function downloadAudio(url, requestedName, binaryPath, ffmpegPath) {
-  const outputDir = path.resolve(__dirname, "output");
+function buildYtDlpArgs({ url, outputDir, outputName, playlistMode, bitrate, ffmpegPath }) {
+  const isPlaylist = playlistMode === "playlist";
+  const outputTemplate = isPlaylist
+    ? path.join(outputDir, "%(playlist_index)03d - %(title)s.%(ext)s")
+    : (outputName
+      ? availableOutputPath(outputDir, safeMp3Name(outputName))
+      : path.join(outputDir, "%(title)s.%(ext)s"));
+
+  const args = [
+    "--format", "bestaudio/best",
+    "--extract-audio",
+    "--audio-format", "mp3",
+    "--audio-quality", bitrate ? `${bitrate}K` : "0",
+    "--windows-filenames",
+    "--trim-filenames", "180",
+    "--ffmpeg-location", path.dirname(ffmpegPath),
+    "--output", outputTemplate,
+    isPlaylist ? "--yes-playlist" : "--no-playlist",
+    "--no-overwrites",
+    "--newline",
+    "--no-colors",
+    url,
+  ];
+  return { args, outputTemplate };
+}
+
+async function downloadAudio({
+  url,
+  outputDir,
+  outputName,
+  playlistMode,
+  bitrate,
+  binaryPath,
+  ffmpegPath,
+  wrapFactory,
+}) {
   fs.mkdirSync(outputDir, { recursive: true });
-  const outputPath = availableOutputPath(outputDir, safeMp3Name(requestedName));
   const progressBar = new cliProgress.SingleBar({
     format: " {bar} {percentage}% | {speed} | ETA {eta}s",
   }, cliProgress.Presets.shades_classic);
   progressBar.start(100, 0, { speed: "starting", eta: "--" });
 
   try {
-    const wrap = new YTDlpWrap(binaryPath);
-    const args = [
-      "--format", "bestaudio/best",
-      "--extract-audio",
-      "--audio-format", "mp3",
-      "--audio-quality", "0",
-      "--ffmpeg-location", path.dirname(ffmpegPath),
-      "--output", outputPath,
-      "--no-playlist",
-      "--newline",
-      "--no-colors",
+    const wrap = wrapFactory ? wrapFactory(binaryPath) : new YTDlpWrap(binaryPath);
+    const { args, outputTemplate } = buildYtDlpArgs({
       url,
-    ];
+      outputDir,
+      outputName,
+      playlistMode,
+      bitrate,
+      ffmpegPath,
+    });
     await runYtDlp(wrap, args, progressBar);
 
-    if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
-      throw new Error("The audio output file was not created or is empty.");
+    if (playlistMode !== "playlist" && outputName) {
+      if (!fs.existsSync(outputTemplate) || fs.statSync(outputTemplate).size === 0) {
+        throw new Error("The audio output file was not created or is empty.");
+      }
+      console.log(`\nSaved MP3: ${outputTemplate}`);
+      return outputTemplate;
     }
-    console.log(`\nSaved MP3: ${outputPath}`);
+    console.log(`\nSaved audio to: ${outputDir}`);
+    return outputDir;
   } finally {
     progressBar.stop();
   }
@@ -318,16 +530,61 @@ async function promptForUrl(rl) {
   }
 }
 
-async function main() {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
+async function resolvePlaylistMode(url, requestedMode, rl) {
+  if (requestedMode === "playlist" || requestedMode === "video") {
+    return requestedMode;
+  }
+  if (!isPlaylistUrl(url)) {
+    return "video";
+  }
+  if (isPurePlaylistUrl(url) || !rl) {
+    return "playlist";
+  }
+  const answer = (await askQuestion(rl, "Playlist detected. Download (1) entire playlist or (2) single video [1]: ")).trim();
+  return answer === "2" ? "video" : "playlist";
+}
+
+async function main(argv = process.argv.slice(2)) {
+  let options;
+  try {
+    options = parseArgs(argv);
+  } catch (error) {
+    console.error(`${error.message}\n\n${usageText()}`);
+    return 1;
+  }
+
+  if (options.help) {
+    console.log(usageText());
+    return 0;
+  }
+
+  let normalizedArgUrl = null;
+  if (options.url) {
+    normalizedArgUrl = normalizeYoutubeUrl(options.url);
+    if (!normalizedArgUrl) {
+      console.error("Please enter a valid YouTube video or playlist URL.");
+      return 1;
+    }
+  }
+
+  const interactive = !normalizedArgUrl
+    || (options.playlistMode === null
+      && isPlaylistUrl(normalizedArgUrl)
+      && !isPurePlaylistUrl(normalizedArgUrl)
+      && process.stdin.isTTY);
+  const rl = interactive
+    ? readline.createInterface({ input: process.stdin, output: process.stdout })
+    : null;
 
   try {
-    const url = await promptForUrl(rl);
-    const enteredName = await askQuestion(rl, "Enter output file name [audio.mp3]: ");
-    const outputName = safeMp3Name(enteredName || "audio.mp3");
+    const url = normalizedArgUrl || await promptForUrl(rl);
+
+    const playlistMode = await resolvePlaylistMode(url, options.playlistMode, rl);
+    let outputName = options.outputName;
+    if (!options.url && playlistMode !== "playlist" && !outputName && rl) {
+      const enteredName = await askQuestion(rl, "Enter output file name (leave blank for video title): ");
+      outputName = enteredName.trim() || null;
+    }
 
     const ffmpegPath = findFfmpeg();
     if (!ffmpegPath) {
@@ -337,30 +594,60 @@ async function main() {
 
     let ytDlpPath;
     try {
-      ytDlpPath = await ensureYtDlp();
+      ytDlpPath = findYtDlp();
     } catch (error) {
-      console.error(`Could not install or start yt-dlp: ${readableDownloadError(error)}`);
+      console.error(error.message);
       return 1;
     }
 
-    console.log("Downloading audio and converting it to MP3...");
+    console.log(playlistMode === "playlist"
+      ? "Downloading playlist audio and converting to MP3..."
+      : "Downloading audio and converting it to MP3...");
     try {
-      await downloadAudio(url, outputName, ytDlpPath, ffmpegPath);
+      await downloadAudio({
+        url,
+        outputDir: options.outputDir,
+        outputName: playlistMode === "playlist" ? null : outputName,
+        playlistMode,
+        bitrate: options.bitrate,
+        binaryPath: ytDlpPath,
+        ffmpegPath,
+      });
       return 0;
     } catch (error) {
       console.error(`\n${readableDownloadError(error)}`);
       return 1;
     }
   } finally {
-    rl.close();
+    if (rl) {
+      rl.close();
+    }
   }
 }
 
-main()
-  .then((exitCode) => {
-    process.exitCode = exitCode;
-  })
-  .catch((error) => {
-    console.error(readableDownloadError(error));
-    process.exitCode = 1;
-  });
+module.exports = {
+  parseArgs,
+  normalizeYoutubeUrl,
+  isPlaylistUrl,
+  isPurePlaylistUrl,
+  safeMp3Name,
+  availableOutputPath,
+  readableDownloadError,
+  findYtDlp,
+  buildYtDlpArgs,
+  runYtDlp,
+  resolvePlaylistMode,
+  downloadAudio,
+  main,
+};
+
+if (require.main === module) {
+  main()
+    .then((exitCode) => {
+      process.exitCode = exitCode;
+    })
+    .catch((error) => {
+      console.error(readableDownloadError(error));
+      process.exitCode = 1;
+    });
+}

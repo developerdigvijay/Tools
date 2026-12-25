@@ -29,3 +29,26 @@ With no paths, choose files in the desktop picker. Alternatively type the comman
 * Default language is hi. Use --language auto or another Whisper language code. Only Hindi in Devanagari is romanized. Review names, spelling, code switches and music by ear. The model can transcribe English phonetically.
 * --line-length accepts 10–100 characters, default 42. Long cues split into at most two lines each. Split times are interpolated within model segments. Invalid durations stop that file. Audio is decoded into memory, so split long recordings on 16 GB systems.
 * Tests use generated WAVs and simulated ASR. Model accuracy and GPU execution need local weights.
+
+## Original caption web app
+
+Run these PowerShell commands from the repository root. The web app uses OpenAI Whisper and PyTorch in `captions\.venv-web`. The Hinglish CLI uses faster-whisper in `captions\.venv`. Their model files are separate.
+
+For a fresh installation, use 64-bit Python 3.14 and check that the FFmpeg executable is on PATH.
+
+```powershell
+ffmpeg -version
+python -m venv .\captions\.venv-web
+.\captions\.venv-web\Scripts\python.exe -m pip install -r .\captions\requirements.txt
+.\captions\.venv-web\Scripts\python.exe -m pip check
+```
+
+Start the app with the web environment's interpreter.
+
+```powershell
+.\captions\.venv-web\Scripts\python.exe .\captions\app.py
+```
+
+Open http://127.0.0.1:5000/ and press Ctrl+C in PowerShell to stop the server. The transcription app uses the same port, so stop it first. In VS Code, select the interpreter above when running `captions/app.py`.
+
+Opening the page does not load a model. Submitting audio can download the selected OpenAI Whisper model if its weights are missing or incomplete. Choose **Base** for a lighter first run on a 4 GB GPU. The app stores SRT files in `captions/output/`.
